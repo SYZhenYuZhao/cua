@@ -9,7 +9,10 @@
 //! process, semantic key window, and per-display front position before it
 //! says `activated: true`.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
@@ -162,6 +165,7 @@ struct ExactWindowObservation {
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
     occluder: Option<Occluder>,
+    sharing_indicator_window_id: Option<u32>,
 }
 
 impl ExactWindowObservation {
@@ -291,9 +295,28 @@ fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> 
         })
 }
 
-fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
+// Raw discovery still retains these windows. Only a positive match (AX
+// semantic WindowSharingSessionButton or upstream ThemeWidgetControlViewService
+// indicator) is excluded from ordinary-window and occlusion comparisons;
+// unknowns keep competing.
+fn exclude_sharing_indicators(windows: &mut Vec<WindowInfo>, indicators: &HashSet<u32>) {
+    windows.retain(|window| !indicators.contains(&window.window_id));
+}
+
+fn sharing_indicators_for(pid: i32) -> HashSet<u32> {
+    let mut indicators = crate::aux_window::sharing_indicator_window_ids(pid);
+    indicators.extend(crate::windows::window_sharing_indicator_ids());
+    indicators
+}
+
+fn observe_exact_window(
+    pid: i32,
+    window_id: u32,
+    indicators: &HashSet<u32>,
+) -> ExactWindowObservation {
     let mut windows = crate::windows::visible_windows();
     windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    exclude_sharing_indicators(&mut windows, indicators);
     let target_visible_ordinary = windows
         .iter()
         .any(|window| window.pid == pid && window.window_id == window_id && window.layer == 0);
@@ -316,6 +339,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         process_front_window_on_display,
         target_visible_ordinary,
         occluder: occluding_window(&windows, window_id),
+        sharing_indicator_window_id: indicators.iter().copied().min(),
     }
 }
 
@@ -348,12 +372,14 @@ fn confirm_already_front(
 }
 
 fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
+    // Probe once per verification. Failure never excludes an unclassified window.
+    let indicators = sharing_indicators_for(pid);
     let deadline = Instant::now() + VERIFY_TIMEOUT;
     let mut stable_since = None;
     let mut observation;
     loop {
         let now = Instant::now();
-        observation = observe_exact_window(pid, window_id);
+        observation = observe_exact_window(pid, window_id, &indicators);
         if observation.exact_postcondition(pid, window_id) {
             let since = stable_since.get_or_insert(now);
             if now.duration_since(*since) >= VERIFY_STABLE {
@@ -441,6 +467,7 @@ fn exact_result(
         "observed": {
             "frontmost_pid": frontmost_pid,
             "workspace_frontmost_pid": observation.workspace_frontmost_pid,
+            "sharing_indicator_window_id": observation.sharing_indicator_window_id,
             "front_process_matches_target": observation.front_process_matches_target,
             "focused_window_id": observation.focused_window_id,
             "frontmost_ordinary_window_id": observation.frontmost_ordinary_window_id,
@@ -577,10 +604,11 @@ impl BringToFrontTool {
                 }));
             }
 
+            let indicators = sharing_indicators_for(pid);
             if let Some((request_accepted, confirmed)) = confirm_already_front(
                 pid,
                 window_id,
-                || observe_exact_window(pid, window_id),
+                || observe_exact_window(pid, window_id, &indicators),
                 || {
                     let native_key_requested =
                         crate::input::skylight::make_exact_window_key(pid, window_id);
@@ -757,6 +785,7 @@ mod tests {
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
             occluder: None,
+            sharing_indicator_window_id: None,
         }
     }
 
@@ -773,6 +802,7 @@ mod tests {
             process_front_window_on_display,
             target_visible_ordinary: true,
             occluder: None,
+            sharing_indicator_window_id: None,
         }
     }
 
@@ -1283,5 +1313,31 @@ mod tests {
         assert_eq!(structured["status"], "activated");
         assert_eq!(structured["activated"], true);
         assert_eq!(structured["exact_window_effect"]["verified"], true);
+    }
+
+    #[test]
+    fn sharing_auxiliary_cannot_outvote_exact_focus_but_small_business_window_can() {
+        let mut small = window(8, 42, 30, 100.0);
+        small.bounds.width = 66.0;
+        small.bounds.height = 20.0;
+        let original = vec![window(7, 42, 10, 100.0), small];
+        let displays = side_by_side_displays();
+        let mut classified = original.clone();
+        exclude_sharing_indicators(&mut classified, &HashSet::from([8]));
+        assert_eq!(
+            front_window_of_process_on_target_display(&classified, &displays, 42, 7),
+            Some(7)
+        );
+        assert_eq!(occluding_window(&classified, 7), None);
+        let mut unknown_or_business = original;
+        exclude_sharing_indicators(&mut unknown_or_business, &HashSet::new());
+        assert_eq!(
+            front_window_of_process_on_target_display(&unknown_or_business, &displays, 42, 7),
+            Some(8)
+        );
+        assert_eq!(
+            front_window_of_process_on_target_display(&unknown_or_business, &displays, 42, 8),
+            Some(8)
+        );
     }
 }
