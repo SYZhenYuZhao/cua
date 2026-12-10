@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 
 REPOSITORY = "SYZhenYuZhao/cua"
-VERSION = "0.73.3-workon.2"
+VERSION = "0.73.3-workon.3"
 TAG = f"workon-cua-v{VERSION}"
 ASSET = f"cua-driver-rs-{VERSION}-darwin-universal-binary.tar.gz"
 UPSTREAM = "f59b340e09a48a9bad90ef96ee5fdbe17c4c8c9a"
@@ -114,8 +114,8 @@ def prepare(root, source_sha, output):
                             if os.environ.get("GITHUB_RUN_ID", "").isdigit() else None),
             "desktopAcceptance": "not performed",
         },
-        "limitations": ["System sharing-indicator classification patch only",
-                        "Window restore/readiness and real-device acceptance remain unverified",
+        "limitations": ["System sharing-indicator classification + attached/nested modal sheet focus and bring_to_front patches",
+                        "Window restore/readiness and full production desktop acceptance remain separate from artifact build",
                         "Does not install or replace any authorized Helper"],
     }
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: workon-cua-patch-0.73.3-workon.2
+  group: workon-cua-patch-0.73.3-workon.3
   cancel-in-progress: false
 
 env:
@@ -44,9 +44,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - name: Run pure sharing-indicator regression tests
+      - name: Run pure sharing-indicator and sheet regression tests
         working-directory: libs/cua-driver/rust
-        run: cargo test --locked -p platform-macos --lib aux_window::tests
+        run: cargo test --locked -p platform-macos --lib -- aux_window::tests exact_target::tests bring_to_front::tests skylight::
       - name: Build both macOS architectures
         working-directory: libs/cua-driver/rust
         env:
@@ -67,7 +67,7 @@ jobs:
         run: python3 .github/scripts/workon_cua_patch_release.py prepare --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/workon-cua-patch"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: workon-cua-patch-0.73.3-workon.2
+          name: workon-cua-patch-0.73.3-workon.3
           path: ${{ runner.temp }}/workon-cua-patch/
           if-no-files-found: error
           retention-days: 90
@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: workon-cua-patch-0.73.3-workon.2
+          name: workon-cua-patch-0.73.3-workon.3
           path: ${{ runner.temp }}/workon-cua-patch
       - name: Create and verify a draft only
         env:
