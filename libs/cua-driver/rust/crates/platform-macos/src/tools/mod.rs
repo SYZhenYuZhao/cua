@@ -239,14 +239,79 @@ fn pid_focused_window(pid: i64) -> Option<u64> {
     crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| u64::from(window.root))
 }
 
+/// Resolve the live target window for an explicit `follow_focused: true` call:
+/// 1. `pid`'s live `AXFocusedWindow` (preferring `own` if it is a panel-sized
+///    layer-0/8 visible window owned by `pid`, falling back to `root` when
+///    `own` belongs to a remote XPC panel service like `openAndSavePanelService`).
+/// 2. `fallback_window_id` if still live and owned by `pid`.
+/// 3. `pid`'s frontmost on-screen panel-sized layer-0/8 window (excluding
+///    window-sharing indicators and tiny tooltips/floating strips).
+fn pid_resolve_focused_window(pid: i64, fallback_window_id: Option<u64>) -> Option<u64> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let indicators = crate::windows::window_sharing_indicator_ids();
+    let is_usable = |wid: u32| -> bool {
+        if indicators.contains(&wid) {
+            return false;
+        }
+        if !matches!(
+            crate::windows::resolve_window_owner(pid_i32, wid),
+            crate::windows::WindowOwner::SamePid
+        ) {
+            return false;
+        }
+        let Some(desc) = crate::windows::describe_window(wid) else {
+            return false;
+        };
+        (desc.layer == 0 || desc.layer == 8)
+            && desc.alpha > 0.0
+            && desc.bounds.width >= 40.0
+            && desc.bounds.height >= 40.0
+    };
+
+    if let Some(ax_win) = crate::ax::bindings::focused_window_id_of_pid(pid_i32) {
+        let candidates = if ax_win.own != ax_win.root {
+            [ax_win.own, ax_win.root]
+        } else {
+            [ax_win.own, 0]
+        };
+        for wid in candidates {
+            if wid != 0 && is_usable(wid) {
+                return Some(u64::from(wid));
+            }
+        }
+    }
+
+    if let Some(fb) = fallback_window_id.and_then(|v| u32::try_from(v).ok()) {
+        if !indicators.contains(&fb)
+            && matches!(
+                crate::windows::resolve_window_owner(pid_i32, fb),
+                crate::windows::WindowOwner::SamePid
+            )
+        {
+            return Some(u64::from(fb));
+        }
+    }
+
+    crate::windows::pid_on_screen_windows_any_layer(pid_i32)
+        .into_iter()
+        .filter(|w| {
+            !indicators.contains(&w.window_id)
+                && (w.layer == 0 || w.layer == 8)
+                && w.bounds.width >= 40.0
+                && w.bounds.height >= 40.0
+        })
+        .max_by_key(|w| (w.is_on_screen, w.z_index.unwrap_or(0)))
+        .map(|w| u64::from(w.window_id))
+}
+
 fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
 ) -> Box<dyn Tool> {
-    Box::new(PidOnlyWindowTargetGuard::new(
-        Box::new(tool),
-        candidates.clone(),
-    ))
+    Box::new(
+        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
+            .with_focused_resolver(Arc::new(pid_resolve_focused_window)),
+    )
 }
 
 /// [`pid_window_guarded`] for keyboard tools: when several visible windows
@@ -258,8 +323,20 @@ fn pid_keyboard_guarded<T: Tool + 'static>(
 ) -> Box<dyn Tool> {
     Box::new(
         PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_fallback_resolver(Arc::new(pid_focused_window)),
+            .with_fallback_resolver(Arc::new(pid_focused_window))
+            .with_focused_resolver(Arc::new(pid_resolve_focused_window)),
     )
+}
+
+fn follow_focused_guarded<T: Tool + 'static>(
+    tool: T,
+    candidates: &WindowTargetCandidates,
+) -> Box<dyn Tool> {
+    Box::new(PidOnlyWindowTargetGuard::follow_focused_only(
+        Box::new(tool),
+        candidates.clone(),
+        Arc::new(pid_resolve_focused_window),
+    ))
 }
 
 pub use check_permissions::{
@@ -1512,11 +1589,13 @@ pub fn register_all(
         registry.retain_session_revive_hook(revive_registration);
     }
 
+    let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
     registry.register(Box::new(list_apps::ListAppsTool));
     registry.register(Box::new(list_windows::ListWindowsTool));
-    registry.register(Box::new(get_window_state::GetWindowStateTool::new(
-        state.clone(),
-    )));
+    registry.register(follow_focused_guarded(
+        get_window_state::GetWindowStateTool::new(state.clone()),
+        &pid_window_candidates,
+    ));
     registry.register(Box::new(
         cua_driver_core::expectation::VerifyStateTool::new(Arc::new(
             cua_driver_core::expectation::ToolObservationProvider::new(
@@ -1528,13 +1607,15 @@ pub fn register_all(
     registry.register(Box::new(launch_app::LaunchAppTool));
     registry.register(Box::new(kill_app::KillAppTool));
     registry.register(Box::new(agent_display::AgentDisplayTool));
-    let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
     registry.register(pid_window_guarded(
         bring_to_front::BringToFrontTool,
         &pid_window_candidates,
     ));
     registry.register(Box::new(set_window_frame::SetWindowFrameTool));
-    registry.register(Box::new(invoke_menu::InvokeMenuTool));
+    registry.register(follow_focused_guarded(
+        invoke_menu::InvokeMenuTool,
+        &pid_window_candidates,
+    ));
     registry.register(pid_window_guarded(
         click::ClickTool::new(state.clone()),
         &pid_window_candidates,

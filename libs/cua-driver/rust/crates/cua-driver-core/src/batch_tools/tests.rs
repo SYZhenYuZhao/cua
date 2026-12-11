@@ -931,3 +931,150 @@ async fn args_mixed_with_a_stray_field_is_still_refused() {
     );
     assert_eq!(harness.hits("press_key"), 0);
 }
+
+#[tokio::test]
+async fn follow_focused_routes_steps_and_observe_to_live_focused_window_without_token_conflict() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::window_target::{
+        PidFocusedWindowResolver, PidOnlyWindowTargetGuard, WindowTargetCandidates,
+    };
+
+    let active_window = Arc::new(AtomicU64::new(41));
+    let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+
+    struct RecordingTool {
+        def: ToolDef,
+        recorded: Arc<Mutex<Vec<(String, Value)>>>,
+        switch_to: Option<(Arc<AtomicU64>, u64)>,
+    }
+
+    #[async_trait]
+    impl Tool for RecordingTool {
+        fn def(&self) -> &ToolDef {
+            &self.def
+        }
+        async fn invoke(&self, args: Value) -> ToolResult {
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((self.def.name.clone(), args.clone()));
+            if let Some((active, next)) = &self.switch_to {
+                active.store(*next, Ordering::SeqCst);
+            }
+            if self.def.name == "get_window_state" {
+                ToolResult::text(format!("window_id={}", args["window_id"]))
+                    .with_structured(json!({
+                        "pid": args["pid"],
+                        "window_id": args["window_id"],
+                    }))
+            } else {
+                ToolResult::text("ok")
+            }
+        }
+    }
+
+    let make_def = |name: &str, extra: Value| {
+        let mut props = serde_json::Map::new();
+        props.insert("session".into(), json!({"type": "string"}));
+        props.insert("pid".into(), json!({"type": "integer"}));
+        props.insert("window_id".into(), json!({"type": "integer"}));
+        for (k, v) in extra.as_object().unwrap() {
+            props.insert(k.clone(), v.clone());
+        }
+        ToolDef {
+            name: name.into(),
+            description: name.into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": props,
+                "additionalProperties": false
+            }),
+            read_only: name == "get_window_state",
+            destructive: name != "get_window_state",
+            idempotent: false,
+            open_world: false,
+        }
+    };
+
+    let candidates: WindowTargetCandidates = Arc::new(|_| vec![]);
+    let active_for_resolver = active_window.clone();
+    let focused: PidFocusedWindowResolver = Arc::new(move |pid, fb| {
+        assert_eq!(pid, 723);
+        assert_eq!(fb, Some(41));
+        Some(active_for_resolver.load(Ordering::SeqCst))
+    });
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(
+        PidOnlyWindowTargetGuard::new(
+            Box::new(RecordingTool {
+                def: make_def("hotkey", json!({"keys": {"type": "array"}})),
+                recorded: recorded.clone(),
+                // Step 1 simulates opening a modal window 80!
+                switch_to: Some((active_window.clone(), 80)),
+            }),
+            candidates.clone(),
+        )
+        .with_focused_resolver(focused.clone()),
+    ));
+    registry.register(Box::new(
+        PidOnlyWindowTargetGuard::new(
+            Box::new(RecordingTool {
+                def: make_def("click", json!({"element_token": {"type": "string"}})),
+                recorded: recorded.clone(),
+                switch_to: None,
+            }),
+            candidates.clone(),
+        )
+        .with_focused_resolver(focused.clone()),
+    ));
+    registry.register(Box::new(PidOnlyWindowTargetGuard::follow_focused_only(
+        Box::new(RecordingTool {
+            def: make_def(
+                "get_window_state",
+                json!({
+                    "include_screenshot": {"type": "boolean"},
+                    "max_elements": {"type": "integer"},
+                    "since": {"type": "string"}
+                }),
+            ),
+            recorded: recorded.clone(),
+            switch_to: None,
+        }),
+        candidates,
+        focused,
+    )));
+    registry.register_session_tools();
+    let registry = Arc::new(registry);
+    registry.init_self_weak();
+
+    let result = registry
+        .invoke(
+            "run_steps",
+            json!({
+                "pid": 723,
+                "follow_focused": true,
+                "fallback_window_id": 41,
+                "steps": [
+                    {"tool": "hotkey", "args": {"keys": ["CMD", "SHIFT", "N"]}},
+                    {"tool": "click", "args": {"element_token": "s00000001:5"}}
+                ],
+                "observe": {"include_screenshot": true}
+            }),
+        )
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    // Step 1 ran on initial focused window 41, then opened modal 80.
+    assert_eq!(calls[0].0, "hotkey");
+    assert_eq!(calls[0].1["window_id"], 41);
+    // Step 2 carried element_token: NO window_id injected (zero conflict).
+    assert_eq!(calls[1].0, "click");
+    assert_eq!(calls[1].1["element_token"], "s00000001:5");
+    assert!(calls[1].1.get("window_id").is_none());
+    // End observe dynamically resolved to newly focused modal window 80!
+    assert_eq!(calls[2].0, "get_window_state");
+    assert_eq!(calls[2].1["window_id"], 80);
+}

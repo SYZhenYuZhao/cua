@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 
 REPOSITORY = "SYZhenYuZhao/cua"
-VERSION = "0.73.3-workon.3"
+VERSION = "0.73.3-workon.4"
 TAG = f"workon-cua-v{VERSION}"
 ASSET = f"cua-driver-rs-{VERSION}-darwin-universal-binary.tar.gz"
 UPSTREAM = "f59b340e09a48a9bad90ef96ee5fdbe17c4c8c9a"
@@ -114,7 +114,7 @@ def prepare(root, source_sha, output):
                             if os.environ.get("GITHUB_RUN_ID", "").isdigit() else None),
             "desktopAcceptance": "not performed",
         },
-        "limitations": ["System sharing-indicator classification + attached/nested modal sheet focus and bring_to_front patches",
+        "limitations": ["System sharing-indicator classification + attached/nested modal sheet focus/bring_to_front + native AXFocusedWindow follow_focused routing",
                         "Window restore/readiness and full production desktop acceptance remain separate from artifact build",
                         "Does not install or replace any authorized Helper"],
     }

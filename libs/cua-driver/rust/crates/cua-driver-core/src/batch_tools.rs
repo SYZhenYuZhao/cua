@@ -262,6 +262,14 @@ impl Tool for RunStepsTool {
                         "type": "string",
                         "description": "Default window title substring for steps that name no window."
                     },
+                    "follow_focused": {
+                        "type": "boolean",
+                        "description": "When true with `pid` and no explicit `window_id`, resolve each step (unless it carries `element_token` or explicit `window_id`) and the end `observe` dynamically to `pid`'s live AXFocusedWindow, falling back to `fallback_window_id`."
+                    },
+                    "fallback_window_id": {
+                        "type": "integer",
+                        "description": "Preferred fallback window_id for `follow_focused` when AXFocusedWindow is unavailable."
+                    },
                     "delivery_mode": {
                         "type": "string",
                         "enum": ["background", "foreground"],
@@ -343,6 +351,10 @@ struct Plan {
     tail_reads: Vec<(&'static str, Value)>,
     /// The window steps inherit when they name none.
     default_window: WindowSpec,
+    /// Dynamically resolve each non-token step and end `observe` to `pid`'s live AXFocusedWindow.
+    follow_focused: bool,
+    /// Preferred fallback window_id when `follow_focused` is true and AXFocusedWindow is unavailable.
+    fallback_window_id: Option<u64>,
     /// Retry a step refused for background delivery once in the foreground.
     foreground_fallback: bool,
     session: Option<String>,
@@ -448,6 +460,26 @@ impl Plan {
             .map(str::to_owned);
 
         let default_window = batch_window(object)?;
+        let follow_focused = match object.get("follow_focused") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(PlanError::batch(
+                    "`follow_focused` must be true or false",
+                ))
+            }
+        };
+        let fallback_window_id = match object.get("fallback_window_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    .ok_or_else(|| {
+                        PlanError::batch("`fallback_window_id` must be a positive integer")
+                    })?,
+            ),
+        };
         let default_delivery = match object.get("delivery_mode") {
             None | Some(Value::Null) => None,
             Some(Value::String(mode)) if matches!(mode.as_str(), "background" | "foreground") => {
@@ -546,6 +578,34 @@ impl Plan {
                     }
                 }
             }
+            if follow_focused {
+                if let (Some(batch_pid), Some(action)) = (default_window.pid, step.action.as_mut()) {
+                    let explicit_target = action.window.window_id.is_some()
+                        || action.window.app.is_some()
+                        || action.window.title.is_some()
+                        || !action.element.is_empty();
+                    let has_token = action
+                        .args
+                        .get("element_token")
+                        .is_some_and(|v| !v.is_null());
+                    if !explicit_target {
+                        if let Some(obj) = action.args.as_object_mut() {
+                            if accepts(registry, action.tool, "pid") {
+                                obj.entry("pid").or_insert_with(|| json!(batch_pid));
+                            }
+                            if !has_token && accepts(registry, action.tool, "follow_focused") {
+                                obj.entry("follow_focused").or_insert(Value::Bool(true));
+                                if let Some(fb) = fallback_window_id {
+                                    if accepts(registry, action.tool, "fallback_window_id") {
+                                        obj.entry("fallback_window_id")
+                                            .or_insert_with(|| json!(fb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // An `element_token` names its snapshot, and so its window; a
             // token the runtime no longer holds names nothing (fail closed).
             let names_window = step.action.as_ref().is_some_and(|action| {
@@ -615,6 +675,8 @@ impl Plan {
             observe,
             tail_reads,
             default_window,
+            follow_focused,
+            fallback_window_id,
             foreground_fallback,
             session,
         })
@@ -769,7 +831,33 @@ impl Plan {
             (None, None) => None,
         };
         if let Some(mut args) = observe {
-            let filled = fill_observed_window(&mut args, last_window.as_ref());
+            let filled = if self.follow_focused
+                && args
+                    .get("window_id")
+                    .is_none_or(Value::is_null)
+            {
+                let obs_pid = args
+                    .get("pid")
+                    .and_then(Value::as_i64)
+                    .or(self.default_window.pid)
+                    .or_else(|| last_window.as_ref().map(|w| w.pid));
+                if let Some(pid) = obs_pid {
+                    if let Some(object) = args.as_object_mut() {
+                        object.entry("pid").or_insert_with(|| json!(pid));
+                        object.insert("follow_focused".into(), Value::Bool(true));
+                        if let Some(fb) = self.fallback_window_id {
+                            object
+                                .entry("fallback_window_id")
+                                .or_insert_with(|| json!(fb));
+                        }
+                    }
+                    true
+                } else {
+                    fill_observed_window(&mut args, last_window.as_ref())
+                }
+            } else {
+                fill_observed_window(&mut args, last_window.as_ref())
+            };
             let result = if filled {
                 registry.invoke(OBSERVE_TOOL, args).await
             } else {
@@ -784,6 +872,18 @@ impl Plan {
                     .map(observation_summary)
                     .unwrap_or_default();
                 if let Some(state) = result.structured_content.clone() {
+                    if let (Some(obs_pid), Some(obs_wid)) = (
+                        state.get("pid").and_then(Value::as_i64),
+                        state.get("window_id").and_then(Value::as_u64),
+                    ) {
+                        last_window = Some(Window {
+                            pid: obs_pid,
+                            window_id: obs_wid,
+                            app: None,
+                            title: None,
+                            on_screen: true,
+                        });
+                    }
                     report["state"] = state;
                 }
                 if !summary.is_empty() {

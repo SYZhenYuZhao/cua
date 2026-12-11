@@ -70,6 +70,46 @@ pub type DesktopPointWindowResolver =
 /// multi-window app (GIMP + docks) otherwise refused every one of them.
 pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Sync + 'static>;
 
+/// `(pid, fallback_window_id)` -> live window_id of `pid` to target when the
+/// caller sets `follow_focused: true` without an explicit `window_id` or
+/// `element_token`: prefers `pid`'s live `AXFocusedWindow` (panel-sized normal
+/// window or modal panel), falling back to `fallback_window_id` if still live,
+/// else `pid`'s frontmost eligible window.
+pub type PidFocusedWindowResolver =
+    Arc<dyn Fn(i64, Option<u64>) -> Option<u64> + Send + Sync + 'static>;
+
+fn parse_optional_u64(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    value.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn with_follow_focused_schema(mut def: ToolDef) -> ToolDef {
+    if let Some(props) = def
+        .input_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.entry("follow_focused".to_owned()).or_insert_with(|| {
+            serde_json::json!({
+                "type": "boolean",
+                "description": "When true with pid and no explicit window_id or element_token, dynamically resolve the target to pid's live AXFocusedWindow (falling back to fallback_window_id or the frontmost eligible window)."
+            })
+        });
+        props
+            .entry("fallback_window_id".to_owned())
+            .or_insert_with(|| {
+                serde_json::json!({
+                    "type": "integer",
+                    "description": "Preferred fallback window_id for follow_focused when AXFocusedWindow is unavailable."
+                })
+            });
+    }
+    def
+}
+
 /// `(pid, snapshot handle)` -> the window that snapshot was taken of.
 pub type SnapshotWindowResolver = Arc<dyn Fn(i64, &str) -> Option<u64> + Send + Sync + 'static>;
 
@@ -101,6 +141,9 @@ pub struct PidOnlyWindowTargetGuard {
     candidates: WindowTargetCandidates,
     point_resolver: Option<DesktopPointWindowResolver>,
     fallback_resolver: Option<PidFallbackWindowResolver>,
+    focused_resolver: Option<PidFocusedWindowResolver>,
+    follow_focused_only: bool,
+    extended_def: Option<ToolDef>,
     snapshot_resolver: Option<SnapshotWindowResolver>,
     token_pid_resolver: Option<TokenPidResolver>,
     not_found_note: Option<PidNotFoundNote>,
@@ -113,10 +156,48 @@ impl PidOnlyWindowTargetGuard {
             candidates,
             point_resolver: None,
             fallback_resolver: None,
+            focused_resolver: None,
+            follow_focused_only: false,
+            extended_def: None,
             snapshot_resolver: None,
             token_pid_resolver: None,
             not_found_note: None,
         }
+    }
+
+    /// Wrap a tool that normally requires an explicit `window_id` (such as
+    /// `get_window_state` or `invoke_menu`) so it ONLY resolves `window_id`
+    /// when `follow_focused: true` is passed with `pid` and no explicit
+    /// `window_id`. Calls without `follow_focused: true` pass straight through
+    /// unchanged.
+    pub fn follow_focused_only(
+        inner: Box<dyn Tool>,
+        candidates: WindowTargetCandidates,
+        resolver: PidFocusedWindowResolver,
+    ) -> Self {
+        let extended_def = Some(with_follow_focused_schema(inner.def().clone()));
+        Self {
+            inner,
+            candidates,
+            point_resolver: None,
+            fallback_resolver: None,
+            focused_resolver: Some(resolver),
+            follow_focused_only: true,
+            extended_def,
+            snapshot_resolver: None,
+            token_pid_resolver: None,
+            not_found_note: None,
+        }
+    }
+
+    /// Enable explicit `follow_focused: true` + optional `fallback_window_id`
+    /// resolution using the platform's live `AXFocusedWindow` resolver.
+    pub fn with_focused_resolver(mut self, resolver: PidFocusedWindowResolver) -> Self {
+        self.focused_resolver = Some(resolver);
+        if self.extended_def.is_none() {
+            self.extended_def = Some(with_follow_focused_schema(self.inner.def().clone()));
+        }
+        self
     }
 
     /// Add what the platform knows about why a pid has no window to the
@@ -157,7 +238,9 @@ impl PidOnlyWindowTargetGuard {
 #[async_trait]
 impl Tool for PidOnlyWindowTargetGuard {
     fn def(&self) -> &ToolDef {
-        self.inner.def()
+        self.extended_def
+            .as_ref()
+            .unwrap_or_else(|| self.inner.def())
     }
 
     fn has_independent_input_lane(&self, args: &Value) -> bool {
@@ -194,6 +277,15 @@ impl Tool for PidOnlyWindowTargetGuard {
     }
 
     async fn invoke(&self, mut args: Value) -> ToolResult {
+        let mut follow_focused = false;
+        let mut fallback_window_id: Option<u64> = None;
+        if let Some(object) = args.as_object_mut() {
+            follow_focused = object
+                .remove("follow_focused")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            fallback_window_id = parse_optional_u64(object.remove("fallback_window_id").as_ref());
+        }
         if let Some(resolver) = &self.token_pid_resolver {
             if let Err(refusal) =
                 crate::element_token::fill_pid_from_token(&mut args, |args| resolver(args))
@@ -214,9 +306,45 @@ impl Tool for PidOnlyWindowTargetGuard {
             return self.inner.invoke(args).await;
         }
 
+        if self.follow_focused_only && !follow_focused {
+            return self.inner.invoke(args).await;
+        }
+
         let Some(pid) = args.get("pid").and_then(Value::as_i64) else {
             return self.inner.invoke(args).await;
         };
+
+        // Explicit `follow_focused: true` resolves directly to `pid`'s live
+        // AXFocusedWindow (falling back to `fallback_window_id` or frontmost
+        // eligible window) without requiring single-window cardinality.
+        if follow_focused
+            && args.get("snapshot_id").is_none_or(Value::is_null)
+            && desktop_frame_point(&args).is_none()
+        {
+            if let Some(resolver) = self.focused_resolver.clone() {
+                let hit = tokio::task::spawn_blocking(move || resolver(pid, fallback_window_id))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(window_id) = hit {
+                    if let Some(object) = args.as_object_mut() {
+                        object.insert("window_id".to_owned(), window_id.into());
+                    }
+                    return self.inner.invoke(args).await;
+                }
+            }
+            if self.follow_focused_only {
+                return ToolResult::error(format!(
+                    "No eligible top-level windows found for pid {pid}."
+                ))
+                .with_structured(serde_json::json!({
+                    "code": "window_target_not_found",
+                    "effect": "refused",
+                    "pid": pid,
+                    "candidates": []
+                }));
+            }
+        }
         // An element addressed through a snapshot belongs to the window that
         // snapshot was taken of (a popup menu, a dialog): route there rather
         // than to the pid's default window, which would only refuse with
@@ -930,5 +1058,125 @@ mod visibility_tests {
         assert_eq!(structured["resolved_window"]["window_id"], 7);
         assert_eq!(structured["resolved_window"]["transient_for"], 3);
         assert_eq!(structured["path"], "mpx");
+    }
+
+    #[tokio::test]
+    async fn follow_focused_resolves_live_window_and_strips_control_args() {
+        use std::sync::Mutex;
+        struct Capture(Arc<Mutex<Option<Value>>>, ToolDef);
+        #[async_trait]
+        impl Tool for Capture {
+            fn def(&self) -> &ToolDef {
+                &self.1
+            }
+            async fn invoke(&self, args: Value) -> ToolResult {
+                *self.0.lock().unwrap() = Some(args);
+                ToolResult::text("ok")
+            }
+        }
+        let make_def = || ToolDef {
+            name: "click".into(),
+            description: "click".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "pid": { "type": "integer" }, "window_id": { "type": "integer" }, "element_token": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        };
+        let captured = Arc::new(Mutex::new(None));
+        let candidates: WindowTargetCandidates = Arc::new(|_| candidates());
+        let focused: PidFocusedWindowResolver = Arc::new(|pid, fb| {
+            assert_eq!(pid, 42);
+            assert_eq!(fb, Some(3));
+            Some(7)
+        });
+        let guard = PidOnlyWindowTargetGuard::new(
+            Box::new(Capture(captured.clone(), make_def())),
+            candidates,
+        )
+        .with_focused_resolver(focused);
+
+        // Advertises follow_focused and fallback_window_id in closed schema.
+        let props = guard.def().input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("follow_focused"));
+        assert!(props.contains_key("fallback_window_id"));
+
+        // Resolves to live focused window (7) and strips control fields.
+        let res = guard
+            .invoke(serde_json::json!({"pid": 42, "follow_focused": true, "fallback_window_id": 3}))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+        let seen = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(seen["window_id"], 7);
+        assert!(seen.get("follow_focused").is_none());
+        assert!(seen.get("fallback_window_id").is_none());
+
+        // Never injects window_id when element_token is present (no conflict).
+        let res = guard
+            .invoke(serde_json::json!({
+                "pid": 42,
+                "follow_focused": true,
+                "fallback_window_id": 3,
+                "element_token": "s00000001:5"
+            }))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+        let seen = captured.lock().unwrap().clone().unwrap();
+        assert!(seen.get("window_id").is_none());
+        assert_eq!(seen["element_token"], "s00000001:5");
+        assert!(seen.get("follow_focused").is_none());
+        assert!(seen.get("fallback_window_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_focused_only_passes_non_follow_calls_through_unchanged() {
+        use std::sync::Mutex;
+        struct Capture(Arc<Mutex<Option<Value>>>, ToolDef);
+        #[async_trait]
+        impl Tool for Capture {
+            fn def(&self) -> &ToolDef {
+                &self.1
+            }
+            async fn invoke(&self, args: Value) -> ToolResult {
+                *self.0.lock().unwrap() = Some(args);
+                ToolResult::text("ok")
+            }
+        }
+        let def = ToolDef {
+            name: "get_window_state".into(),
+            description: "state".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["pid", "window_id"],
+                "properties": { "pid": { "type": "integer" }, "window_id": { "type": "integer" } },
+                "additionalProperties": false
+            }),
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        };
+        let captured = Arc::new(Mutex::new(None));
+        let candidates: WindowTargetCandidates = Arc::new(|_| candidates());
+        let focused: PidFocusedWindowResolver = Arc::new(|_, _| Some(99));
+        let guard = PidOnlyWindowTargetGuard::follow_focused_only(
+            Box::new(Capture(captured.clone(), def)),
+            candidates,
+            focused,
+        );
+
+        // Without follow_focused, passes straight through (does not inject window_id).
+        let _ = guard.invoke(serde_json::json!({"pid": 42})).await;
+        assert!(captured.lock().unwrap().as_ref().unwrap().get("window_id").is_none());
+
+        // With follow_focused: true, resolves focused window (99).
+        let _ = guard
+            .invoke(serde_json::json!({"pid": 42, "follow_focused": true, "fallback_window_id": 3}))
+            .await;
+        assert_eq!(captured.lock().unwrap().as_ref().unwrap()["window_id"], 99);
     }
 }
