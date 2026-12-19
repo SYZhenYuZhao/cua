@@ -327,10 +327,31 @@ impl Tool for PidOnlyWindowTargetGuard {
                     .ok()
                     .flatten();
                 if let Some(window_id) = hit {
+                    let retry_args = if self.inner.def().read_only
+                        && fallback_window_id.is_some_and(|fb| fb != window_id)
+                    {
+                        Some(args.clone())
+                    } else {
+                        None
+                    };
                     if let Some(object) = args.as_object_mut() {
                         object.insert("window_id".to_owned(), window_id.into());
                     }
-                    return self.inner.invoke(args).await;
+                    let result = self.inner.invoke(args).await;
+                    if result.is_error == Some(true) {
+                        if let (Some(mut fallback_args), Some(fb)) =
+                            (retry_args, fallback_window_id)
+                        {
+                            if let Some(object) = fallback_args.as_object_mut() {
+                                object.insert("window_id".to_owned(), fb.into());
+                            }
+                            let fallback_result = self.inner.invoke(fallback_args).await;
+                            if fallback_result.is_error != Some(true) {
+                                return fallback_result;
+                            }
+                        }
+                    }
+                    return result;
                 }
             }
             if self.follow_focused_only {
@@ -1171,12 +1192,87 @@ mod visibility_tests {
 
         // Without follow_focused, passes straight through (does not inject window_id).
         let _ = guard.invoke(serde_json::json!({"pid": 42})).await;
-        assert!(captured.lock().unwrap().as_ref().unwrap().get("window_id").is_none());
+        assert!(captured
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get("window_id")
+            .is_none());
 
         // With follow_focused: true, resolves focused window (99).
         let _ = guard
             .invoke(serde_json::json!({"pid": 42, "follow_focused": true, "fallback_window_id": 3}))
             .await;
         assert_eq!(captured.lock().unwrap().as_ref().unwrap()["window_id"], 99);
+    }
+
+    #[tokio::test]
+    async fn follow_focused_read_only_retries_fallback_when_transient_window_fails() {
+        use std::sync::Mutex;
+        struct FlakyModal(Arc<Mutex<Vec<u64>>>, ToolDef);
+        #[async_trait]
+        impl Tool for FlakyModal {
+            fn def(&self) -> &ToolDef {
+                &self.1
+            }
+            async fn invoke(&self, args: Value) -> ToolResult {
+                let wid = args["window_id"].as_u64().unwrap_or(0);
+                self.0.lock().unwrap().push(wid);
+                if wid == 71 {
+                    ToolResult::error(
+                        "No content produced (neither AX tree nor screenshot succeeded)",
+                    )
+                } else {
+                    ToolResult::text(format!("window_id={wid} ok"))
+                }
+            }
+        }
+        let make_def = |name: &str, read_only: bool| ToolDef {
+            name: name.into(),
+            description: "tool".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "pid": { "type": "integer" }, "window_id": { "type": "integer" } },
+                "additionalProperties": false
+            }),
+            read_only,
+            destructive: !read_only,
+            idempotent: read_only,
+            open_world: false,
+        };
+
+        // Read-only get_window_state retries fallback_window_id (38) when dying modal (71) fails.
+        let read_calls = Arc::new(Mutex::new(Vec::new()));
+        let read_guard = PidOnlyWindowTargetGuard::follow_focused_only(
+            Box::new(FlakyModal(
+                read_calls.clone(),
+                make_def("get_window_state", true),
+            )),
+            Arc::new(|_| candidates()),
+            Arc::new(|_, _| Some(71)),
+        );
+        let res = read_guard
+            .invoke(
+                serde_json::json!({"pid": 1045, "follow_focused": true, "fallback_window_id": 38}),
+            )
+            .await;
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(*read_calls.lock().unwrap(), vec![71, 38]);
+
+        // Side-effecting click MUST NOT retry fallback_window_id on error.
+        let write_calls = Arc::new(Mutex::new(Vec::new()));
+        let write_guard = PidOnlyWindowTargetGuard::new(
+            Box::new(FlakyModal(write_calls.clone(), make_def("click", false))),
+            Arc::new(|_| candidates()),
+        )
+        .with_focused_resolver(Arc::new(|_, _| Some(71)));
+        let write_res = write_guard
+            .invoke(
+                serde_json::json!({"pid": 1045, "follow_focused": true, "fallback_window_id": 38}),
+            )
+            .await;
+        assert_eq!(write_res.is_error, Some(true));
+        assert_eq!(*write_calls.lock().unwrap(), vec![71]);
     }
 }
